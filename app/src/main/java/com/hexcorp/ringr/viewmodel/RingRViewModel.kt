@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.hexcorp.ringr.service.DownloadEventBus
 import com.hexcorp.ringr.service.DownloadService
+import com.hexcorp.ringr.service.LoadingStage
 import com.hexcorp.ringr.extractor.ExtractorManager
 import com.hexcorp.ringr.extractor.PcmData
 import com.hexcorp.ringr.extractor.RingRExtractionException
@@ -40,6 +41,8 @@ data class RingRUiState(
     val step: Step = Step.LANDING,
     val job: RingRJob? = null,
     val loading: Boolean = false,
+    val loadingStage: LoadingStage? = null,
+    val loadingProgress: Float? = null,
     val error: String? = null,
 )
 
@@ -61,6 +64,8 @@ class RingRViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(
                             step = Step.TRIM,
                             loading = false,
+                            loadingStage = null,
+                            loadingProgress = null,
                             job = RingRJob(
                                 id = result.jobId,
                                 url = result.cleanUrl,
@@ -84,10 +89,40 @@ class RingRViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             DownloadEventBus.error.collect { msg ->
                 if (msg != null && _uiState.value.step == Step.LOADING) {
-                    _uiState.update { it.copy(step = Step.LANDING, loading = false, error = msg) }
+                    _uiState.update {
+                        it.copy(
+                            step = Step.LANDING,
+                            loading = false,
+                            loadingStage = null,
+                            loadingProgress = null,
+                            error = msg,
+                        )
+                    }
                     currentJobId = null
                     currentCleanUrl = null
                     DownloadEventBus.clear()
+                }
+            }
+        }
+        viewModelScope.launch {
+            DownloadEventBus.progress.collect { progress ->
+                if (progress == null) return@collect
+                val state = _uiState.value
+                if (state.step == Step.LOADING &&
+                    state.loadingStage != LoadingStage.CREATING_RINGTONE
+                ) {
+                    _uiState.update {
+                        if (it.step == Step.LOADING &&
+                            it.loadingStage != LoadingStage.CREATING_RINGTONE
+                        ) {
+                            it.copy(
+                                loadingStage = progress.stage,
+                                loadingProgress = progress.fraction,
+                            )
+                        } else {
+                            it
+                        }
+                    }
                 }
             }
         }
@@ -123,7 +158,16 @@ class RingRViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        _uiState.update { it.copy(step = Step.LOADING, loading = true, error = null) }
+        DownloadEventBus.clear()
+        _uiState.update {
+            it.copy(
+                step = Step.LOADING,
+                loading = true,
+                loadingStage = LoadingStage.FETCHING_INFO,
+                loadingProgress = null,
+                error = null,
+            )
+        }
 
         val jobId = UUID.randomUUID().toString().take(10)
         currentJobId = jobId
@@ -142,7 +186,15 @@ class RingRViewModel(application: Application) : AndroidViewModel(application) {
     fun proceedToFinalize(startSec: Double, endSec: Double) {
         val job = _uiState.value.job ?: return
 
-        _uiState.update { it.copy(step = Step.LOADING, loading = true, error = null) }
+        _uiState.update {
+            it.copy(
+                step = Step.LOADING,
+                loading = true,
+                loadingStage = LoadingStage.CREATING_RINGTONE,
+                loadingProgress = 0f,
+                error = null,
+            )
+        }
 
         viewModelScope.launch {
             try {
@@ -152,7 +204,17 @@ class RingRViewModel(application: Application) : AndroidViewModel(application) {
                     durationSec = endSec - startSec,
                     pcmFile = job.pcmFile,
                     pcmData = job.pcmData,
-                )
+                ) { fraction ->
+                    _uiState.update { state ->
+                        if (state.step == Step.LOADING &&
+                            state.loadingStage == LoadingStage.CREATING_RINGTONE
+                        ) {
+                            state.copy(loadingProgress = fraction)
+                        } else {
+                            state
+                        }
+                    }
+                }
                 job.sourceFile?.delete()
                 job.pcmFile?.delete()
                 val ringtoneDuration = (endSec - startSec).toFloat()
@@ -160,13 +222,31 @@ class RingRViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         step = Step.FINALIZE,
                         loading = false,
+                        loadingStage = null,
+                        loadingProgress = null,
                         job = job.copy(ringtoneFile = ringtoneFile, ringtoneDurationSeconds = ringtoneDuration),
                     )
                 }
             } catch (e: RingRExtractionException) {
-                _uiState.update { it.copy(step = Step.TRIM, loading = false, error = e.message) }
+                _uiState.update {
+                    it.copy(
+                        step = Step.TRIM,
+                        loading = false,
+                        loadingStage = null,
+                        loadingProgress = null,
+                        error = e.message,
+                    )
+                }
             } catch (e: Exception) {
-                _uiState.update { it.copy(step = Step.TRIM, loading = false, error = "Could not process that clip.") }
+                _uiState.update {
+                    it.copy(
+                        step = Step.TRIM,
+                        loading = false,
+                        loadingStage = null,
+                        loadingProgress = null,
+                        error = "Could not process that clip.",
+                    )
+                }
             }
         }
     }
@@ -185,7 +265,7 @@ class RingRViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun backToTrim() {
-        _uiState.update { it.copy(step = Step.TRIM, error = null) }
+        _uiState.update { it.copy(step = Step.TRIM, error = null, loadingStage = null, loadingProgress = null) }
     }
 
     fun makeAnother() {

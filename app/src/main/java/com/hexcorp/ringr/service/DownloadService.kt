@@ -36,6 +36,19 @@ data class DownloadResult(
     val waveform: List<Float>,
 )
 
+enum class LoadingStage {
+    FETCHING_INFO,
+    DOWNLOADING_AUDIO,
+    PREPARING_AUDIO,
+    BUILDING_WAVEFORM,
+    CREATING_RINGTONE,
+}
+
+data class LoadingProgress(
+    val stage: LoadingStage,
+    val fraction: Float?,
+)
+
 object DownloadEventBus {
     private val _result = MutableStateFlow<DownloadResult?>(null)
     val result: StateFlow<DownloadResult?> = _result.asStateFlow()
@@ -43,11 +56,18 @@ object DownloadEventBus {
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
+    private val _progress = MutableStateFlow<LoadingProgress?>(null)
+    val progress: StateFlow<LoadingProgress?> = _progress.asStateFlow()
+
     fun post(result: DownloadResult) { _result.value = result }
     fun postError(msg: String) { _error.value = msg }
+    fun postProgress(stage: LoadingStage, fraction: Float?) {
+        _progress.value = LoadingProgress(stage, fraction?.coerceIn(0f, 1f))
+    }
     fun clear() {
         _result.value = null
         _error.value = null
+        _progress.value = null
     }
 }
 
@@ -55,6 +75,7 @@ class DownloadService : Service() {
 
     private lateinit var manager: ExtractorManager
     private var downloadJob: Job? = null
+    private var activeJobId: String? = null
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     override fun onCreate() {
@@ -82,22 +103,38 @@ class DownloadService : Service() {
 
     private fun startDownload(url: String, jobId: String, cleanUrl: String) {
         cancelled = false
+        activeJobId = jobId
+        DownloadEventBus.clear()
+        reportProgress(jobId, LoadingStage.FETCHING_INFO, null)
         startForeground(NOTIFICATION_ID, buildForegroundNotification())
 
         downloadJob = serviceScope.launch {
             try {
                 if (!isActive || cancelled) return@launch
-                val extracted = manager.fetchAndExtract(url, jobId)
+                val extracted = manager.fetchAndExtract(url, jobId) { fraction ->
+                    reportProgress(jobId, LoadingStage.DOWNLOADING_AUDIO, fraction)
+                }
                 if (!isActive || cancelled) return@launch
                 val meta = extracted.meta
                 val sourceFile = extracted.file
                 val pcmFile = manager.pcmFile(jobId)
-                val pcmData = manager.extractPcm(sourceFile, pcmFile)
+                reportProgress(jobId, LoadingStage.PREPARING_AUDIO, null)
+                val pcmData = manager.extractPcm(
+                    sourceFile = sourceFile,
+                    pcmOutFile = pcmFile,
+                    durationSeconds = meta.durationSeconds,
+                ) { fraction ->
+                    reportProgress(jobId, LoadingStage.PREPARING_AUDIO, fraction)
+                }
                 if (!isActive || cancelled) return@launch
-                val waveform = manager.extractWaveform(pcmFile, pcmData)
+                reportProgress(jobId, LoadingStage.PREPARING_AUDIO, 1f)
+                reportProgress(jobId, LoadingStage.BUILDING_WAVEFORM, 0f)
+                val waveform = manager.extractWaveform(pcmFile, pcmData) { fraction ->
+                    reportProgress(jobId, LoadingStage.BUILDING_WAVEFORM, fraction)
+                }
 
                 if (cancelled) return@launch
-
+                reportProgress(jobId, LoadingStage.BUILDING_WAVEFORM, 1f)
                 DownloadEventBus.post(DownloadResult(jobId, cleanUrl, meta, sourceFile, pcmFile, pcmData, waveform))
 
                 if (!RingRApp.isForeground) {
@@ -125,13 +162,23 @@ class DownloadService : Service() {
                     }
                 }
             } finally {
-                stopSelf()
+                if (activeJobId == jobId) {
+                    activeJobId = null
+                    stopSelf()
+                }
             }
+        }
+    }
+
+    private fun reportProgress(jobId: String, stage: LoadingStage, fraction: Float?) {
+        if (!cancelled && activeJobId == jobId) {
+            DownloadEventBus.postProgress(stage, fraction)
         }
     }
 
     private fun cancelDownload(jobId: String?) {
         cancelled = true
+        activeJobId = null
         jobId?.let { manager.cancel(it) }
         downloadJob?.cancel()
         downloadJob = null
@@ -143,6 +190,7 @@ class DownloadService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         cancelled = true
+        activeJobId = null
         downloadJob?.cancel()
         downloadJob = null
         serviceScope.cancel()

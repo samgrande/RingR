@@ -18,7 +18,6 @@ import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -34,6 +33,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,12 +42,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.ColorFilter
@@ -72,9 +72,11 @@ import com.hexcorp.ringr.ui.screens.FinalizeScreen
 import com.hexcorp.ringr.ui.screens.LandingScreen
 import com.hexcorp.ringr.ui.screens.TrimScreen
 import com.hexcorp.ringr.ui.theme.RingRTheme
+import com.hexcorp.ringr.service.LoadingStage
 import com.hexcorp.ringr.viewmodel.RingRViewModel
 import com.hexcorp.ringr.viewmodel.Step
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
@@ -236,20 +238,15 @@ fun RingRApp(viewModel: RingRViewModel) {
                                 value = primaryArgb,
                             ),
                         )
-                        val messages = listOf(
-                            "Cooking your ringtone...",
-                            "Fetching dope tunes...",
-                            "Vibing it up...",
-                            "Definitely working...",
-                            "Good choice of tune...",
-                        )
-                        var messageIndex by remember { mutableIntStateOf(0) }
-                        LaunchedEffect(Unit) {
-                            while (true) {
-                                delay(4000)
-                                messageIndex = (messageIndex + 1) % messages.size
-                            }
+                        val stageLabel = when (uiState.loadingStage) {
+                            LoadingStage.FETCHING_INFO -> "Fetching song info..."
+                            LoadingStage.DOWNLOADING_AUDIO -> "Downloading audio..."
+                            LoadingStage.PREPARING_AUDIO -> "Preparing audio..."
+                            LoadingStage.BUILDING_WAVEFORM -> "Building waveform..."
+                            LoadingStage.CREATING_RINGTONE -> "Creating ringtone..."
+                            null -> "Working on it..."
                         }
+                        val fraction = uiState.loadingProgress
 
                         Box(
                             modifier = Modifier.fillMaxSize(),
@@ -276,17 +273,35 @@ fun RingRApp(viewModel: RingRViewModel) {
                                     )
                                 }
                                 Spacer(Modifier.height(40.dp))
-                                AnimatedContent(
-                                    targetState = messageIndex,
-                                    transitionSpec = {
-                                        fadeIn(tween(250, delayMillis = 150)) togetherWith fadeOut(tween(150))
-                                    },
-                                    label = "loadingMessage",
-                                ) { index ->
+                                Text(
+                                    text = stageLabel,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(16.dp))
+                                val progressModifier = Modifier
+                                    .width(220.dp)
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50))
+                                if (fraction != null) {
+                                    LinearProgressIndicator(
+                                        progress = { fraction },
+                                        modifier = progressModifier,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
                                     Text(
-                                        text = messages[index],
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        text = "${(fraction * 100).roundToInt()}%",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = progressModifier,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     )
                                 }
                             }

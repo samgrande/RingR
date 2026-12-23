@@ -60,7 +60,11 @@ class ExtractorManager(private val context: Context) {
         .callTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    suspend fun fetchAndExtract(url: String, jobId: String): ExtractedAudio {
+    suspend fun fetchAndExtract(
+        url: String,
+        jobId: String,
+        onDownloadProgress: (Float?) -> Unit = {},
+    ): ExtractedAudio {
         // Detached scope so a timeout can return to the UI even if a blocking
         // extractor/OkHttp call ignores cancellation; OkHttp call timeouts bound
         // how long the orphaned call can keep running.
@@ -108,6 +112,12 @@ class ExtractorManager(private val context: Context) {
                     }
                     val body = resp.body!!
                     val contentLength = body.contentLength()
+                    val reportProgress = if (contentLength > 0L) {
+                        throttledProgress { onDownloadProgress(it) }
+                    } else {
+                        null
+                    }
+                    onDownloadProgress(if (reportProgress != null) 0f else null)
                     val startMs = android.os.SystemClock.elapsedRealtime()
                     var totalRead = 0L
                     body.byteStream().use { input ->
@@ -118,9 +128,11 @@ class ExtractorManager(private val context: Context) {
                                 if (n < 0) break
                                 out.write(buf, 0, n)
                                 totalRead += n
+                                reportProgress?.invoke(totalRead.toFloat() / contentLength.toFloat())
                             }
                         }
                     }
+                    reportProgress?.invoke(1f)
                     val elapsed = (android.os.SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
                     Log.i(TAG, "download: status=${resp.code} $totalRead/$contentLength bytes in ${elapsed}ms (${totalRead * 1000 / elapsed} B/s)")
                 }
@@ -157,6 +169,7 @@ class ExtractorManager(private val context: Context) {
         durationSec: Double,
         pcmFile: File? = null,
         pcmData: PcmData? = null,
+        onProgress: (Float) -> Unit = {},
     ): File = withContext(Dispatchers.IO) {
         val pcm = pcmFile
             ?: throw RingRExtractionException("Audio not decoded yet.")
@@ -173,6 +186,9 @@ class ExtractorManager(private val context: Context) {
         Log.i(TAG, "trimAudio: startSec=$startSec durationSec=$durationSec " +
                 "sampleRate=${info.sampleRate} startFrame=$startFrame endFrame=$endFrame " +
                 "frameCount=$frameCount totalFrames=${info.totalFrames}")
+
+        val reportProgress = throttledProgress(onProgress)
+        reportProgress(0f)
 
         val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
         try {
@@ -226,6 +242,7 @@ class ExtractorManager(private val context: Context) {
                                 } else {
                                     inputBytesLeft -= read
                                     framesFed += read / bytesPerFrame
+                                    reportProgress(framesFed.toFloat() / frameCount.toFloat())
                                     val pts = framesFed * 1_000_000L / info.sampleRate
                                     encoder.queueInputBuffer(inputIndex, 0, read, pts, 0)
                                 }
@@ -268,6 +285,7 @@ class ExtractorManager(private val context: Context) {
                 }
             }
 
+            reportProgress(1f)
             Log.i(TAG, "trimAudio: OK — frameCount=$frameCount file=${outFile.length()} bytes")
         } catch (e: RingRExtractionException) {
             throw e
@@ -281,8 +299,21 @@ class ExtractorManager(private val context: Context) {
         outFile
     }
 
-    suspend fun extractPcm(sourceFile: File, pcmOutFile: File): PcmData? = withContext(Dispatchers.IO) {
+    suspend fun extractPcm(
+        sourceFile: File,
+        pcmOutFile: File,
+        durationSeconds: Int? = null,
+        onProgress: (Float) -> Unit = {},
+    ): PcmData? = withContext(Dispatchers.IO) {
         if (!sourceFile.exists()) return@withContext null
+
+        val durationUs = durationSeconds
+            ?.takeIf { it > 0 }
+            ?.toLong()
+            ?.times(1_000_000L)
+            ?: 0L
+        val reportProgress = throttledProgress(onProgress)
+        if (durationUs > 0L) reportProgress(0f)
 
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
@@ -364,6 +395,11 @@ class ExtractorManager(private val context: Context) {
                                 }
                                 out.write(mono, 0, writePos)
                                 totalFrames += frames
+                                if (durationUs > 0L && bufferInfo.presentationTimeUs > 0L) {
+                                    reportProgress(
+                                        bufferInfo.presentationTimeUs.toFloat() / durationUs.toFloat()
+                                    )
+                                }
                             }
                             codec.releaseOutputBuffer(outputIndex, false)
                             if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
@@ -379,6 +415,7 @@ class ExtractorManager(private val context: Context) {
                 }
             }
 
+            if (durationUs > 0L) reportProgress(1f)
             Log.i(TAG, "extractPcm: OK — sampleRate=$sampleRate frames=$totalFrames " +
                     "file=${pcmOutFile.length()} bytes")
             PcmData(sampleRate = sampleRate, channelCount = 1, totalFrames = totalFrames)
@@ -391,14 +428,23 @@ class ExtractorManager(private val context: Context) {
         }
     }
 
-    suspend fun extractWaveform(pcmFile: File?, pcmData: PcmData?): List<Float> = withContext(Dispatchers.IO) {
+    suspend fun extractWaveform(
+        pcmFile: File?,
+        pcmData: PcmData?,
+        onProgress: (Float) -> Unit = {},
+    ): List<Float> = withContext(Dispatchers.IO) {
         if (pcmFile == null || pcmData == null || !pcmFile.exists() || pcmData.totalFrames <= 0L) {
             return@withContext emptyList()
         }
 
+        val reportProgress = throttledProgress(onProgress)
+        reportProgress(0f)
+
         try {
             val targetBars = 600
             val groupSize = (pcmData.totalFrames / targetBars).coerceAtLeast(1L)
+            val totalBytes = pcmData.totalFrames * 2L
+            var bytesRead = 0L
 
             val waveform = FloatArray(targetBars)
             var barIndex = 0
@@ -410,6 +456,8 @@ class ExtractorManager(private val context: Context) {
                 val bytes = ByteArray(8192)
                 var n = inp.read(bytes)
                 while (n > 0) {
+                    bytesRead += n
+                    reportProgress(bytesRead.toFloat() / totalBytes.toFloat())
                     val count = n / 2
                     var p = 0
                     for (i in 0 until count) {
@@ -432,6 +480,7 @@ class ExtractorManager(private val context: Context) {
                 if (framesInBar > 0 && barIndex < targetBars) waveform[barIndex] = barMax
             }
 
+            reportProgress(1f)
             waveform.toList()
         } catch (e: Exception) {
             Log.w(TAG, "waveform extraction failed", e)
@@ -457,5 +506,23 @@ class ExtractorManager(private val context: Context) {
     companion object {
         private const val TAG = "ExtractorManager"
         private const val EXTRACTION_TIMEOUT_MS = 60_000L
+        private const val PROGRESS_UPDATE_INTERVAL_MS = 100L
+    }
+
+    private fun throttledProgress(onProgress: (Float) -> Unit): (Float) -> Unit {
+        var lastFraction = -1f
+        var lastTimeMs = 0L
+        return { raw ->
+            val fraction = raw.coerceIn(0f, 1f)
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastFraction < 0f ||
+                fraction >= 1f ||
+                (fraction > lastFraction && now - lastTimeMs >= PROGRESS_UPDATE_INTERVAL_MS)
+            ) {
+                lastFraction = fraction
+                lastTimeMs = now
+                onProgress(fraction)
+            }
+        }
     }
 }
