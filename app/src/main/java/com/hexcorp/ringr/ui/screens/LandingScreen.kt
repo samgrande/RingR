@@ -134,7 +134,11 @@ fun LandingScreen(
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         clipboard.primaryClip?.getItemAt(0)?.text?.let { url = it.toString() }
                     },
-                    colors = ButtonDefaults.textButtonColors(containerColor = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface),
+                    enabled = url.isEmpty(),
+                    colors = ButtonDefaults.textButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    ),
                     shape = RoundedCornerShape(50),
                 ) {
                     Text("PASTE", fontWeight = FontWeight.Bold, fontSize = 12.sp)
