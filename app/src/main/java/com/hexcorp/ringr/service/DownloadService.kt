@@ -13,6 +13,7 @@ import com.hexcorp.ringr.extractor.ExtractorManager
 import com.hexcorp.ringr.extractor.PcmData
 import com.hexcorp.ringr.extractor.RingRExtractionException
 import com.hexcorp.ringr.extractor.VideoMeta
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -86,10 +87,10 @@ class DownloadService : Service() {
         downloadJob = serviceScope.launch {
             try {
                 if (!isActive || cancelled) return@launch
-                val meta = manager.fetchInfo(url)
+                val extracted = manager.fetchAndExtract(url, jobId)
                 if (!isActive || cancelled) return@launch
-                val sourceFile = manager.extractAudio(url, jobId)
-                if (!isActive || cancelled) return@launch
+                val meta = extracted.meta
+                val sourceFile = extracted.file
                 val pcmFile = manager.pcmFile(jobId)
                 val pcmData = manager.extractPcm(sourceFile, pcmFile)
                 if (!isActive || cancelled) return@launch
@@ -102,21 +103,25 @@ class DownloadService : Service() {
                 if (!RingRApp.isForeground) {
                     showReadyNotification(meta.title)
                 }
+            } catch (e: CancellationException) {
+                Log.i(TAG, "Download cancelled for $url")
+                throw e
             } catch (e: RingRExtractionException) {
                 if (!cancelled) {
+                    Log.e(TAG, "Download failed for $url", e)
+                    val msg = e.message ?: "Download failed"
+                    DownloadEventBus.postError(msg)
                     if (!RingRApp.isForeground) {
-                        showReadyNotification("Download failed")
-                    } else {
-                        DownloadEventBus.postError(e.message ?: "Download failed")
+                        showFailedNotification(msg)
                     }
                 }
             } catch (e: Exception) {
                 if (!cancelled) {
+                    Log.e(TAG, "Download failed for $url", e)
                     val msg = e.message ?: "Download failed"
+                    DownloadEventBus.postError(msg)
                     if (!RingRApp.isForeground) {
-                        showReadyNotification("Download failed")
-                    } else {
-                        DownloadEventBus.postError(msg)
+                        showFailedNotification(msg)
                     }
                 }
             } finally {
@@ -151,6 +156,14 @@ class DownloadService : Service() {
         .build()
 
     private fun showReadyNotification(title: String) {
+        showNotification("Ringtone ready to crop!", title)
+    }
+
+    private fun showFailedNotification(message: String) {
+        showNotification("Download failed", message)
+    }
+
+    private fun showNotification(title: String, text: String) {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -160,8 +173,8 @@ class DownloadService : Service() {
         )
 
         val notification = NotificationCompat.Builder(this, RingRApp.READY_CHANNEL_ID)
-            .setContentTitle("Ringtone ready to crop!")
-            .setContentText(title)
+            .setContentTitle(title)
+            .setContentText(text)
             .setSmallIcon(R.drawable.ic_notification_tune)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)

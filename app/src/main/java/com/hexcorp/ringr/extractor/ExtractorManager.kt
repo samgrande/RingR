@@ -7,8 +7,16 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request as OkRequest
 import org.schabi.newpipe.extractor.MediaFormat as NewPipeMediaFormat
@@ -19,6 +27,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
 
 data class VideoMeta(
     val title: String,
@@ -33,6 +42,11 @@ data class PcmData(
     val totalFrames: Long,
 )
 
+data class ExtractedAudio(
+    val meta: VideoMeta,
+    val file: File,
+)
+
 class RingRExtractionException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 class ExtractorManager(private val context: Context) {
@@ -40,67 +54,100 @@ class ExtractorManager(private val context: Context) {
     private val workDir: File
         get() = File(context.cacheDir, "ringr").apply { mkdirs() }
 
-    suspend fun fetchInfo(url: String): VideoMeta = withContext(Dispatchers.IO) {
-        try {
-            val info = StreamInfo.getInfo(ServiceList.YouTube, url)
-            VideoMeta(
-                title = info.name ?: "Untitled",
-                uploader = info.uploaderName ?: "Unknown uploader",
-                thumbnailUrl = info.thumbnails.maxByOrNull { it.width }?.url,
-                durationSeconds = info.duration.takeIf { it > 0 }?.toInt(),
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "fetchInfo failed for $url", e)
-            throw RingRExtractionException("Could not read that link. Check the URL and try again.", e)
-        }
-    }
+    private val audioClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(60, TimeUnit.SECONDS)
+        .build()
 
-    suspend fun extractAudio(url: String, jobId: String): File = withContext(Dispatchers.IO) {
-        try {
-            val info = StreamInfo.getInfo(ServiceList.YouTube, url)
-            val bestAudio = info.audioStreams
-                .firstOrNull {
-                    it.format == NewPipeMediaFormat.M4A &&
-                        it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
-                }
-                ?: info.audioStreams.maxByOrNull { it.averageBitrate }
-                ?: throw RingRExtractionException("No audio stream found for that link.")
-
-            val suffix = bestAudio.format?.suffix ?: "m4a"
-            val outFile = File(workDir, "$jobId.source.$suffix")
-            Log.i(
-                TAG,
-                "extractAudio: format=${bestAudio.format?.name} suffix=$suffix " +
-                    "bitrate=${bestAudio.averageBitrate} url=${bestAudio.content.take(80)}"
-            )
-
-            val client = OkHttpClient()
-            val request = OkRequest.Builder()
-                .url(bestAudio.content)
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
-                        "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+    suspend fun fetchAndExtract(url: String, jobId: String): ExtractedAudio {
+        // Detached scope so a timeout can return to the UI even if a blocking
+        // extractor/OkHttp call ignores cancellation; OkHttp call timeouts bound
+        // how long the orphaned call can keep running.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val work = scope.async {
+            try {
+                val info = StreamInfo.getInfo(ServiceList.YouTube, url)
+                val meta = VideoMeta(
+                    title = info.name ?: "Untitled",
+                    uploader = info.uploaderName ?: "Unknown uploader",
+                    thumbnailUrl = info.thumbnails.maxByOrNull { it.width }?.url,
+                    durationSeconds = info.duration.takeIf { it > 0 }?.toInt(),
                 )
-                .build()
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw RingRExtractionException("Download failed (${resp.code}).")
-                }
-                outFile.outputStream().use { out ->
-                    resp.body!!.byteStream().copyTo(out)
-                }
-            }
+                val bestAudio = info.audioStreams
+                    .firstOrNull {
+                        it.format == NewPipeMediaFormat.M4A &&
+                            it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
+                    }
+                    ?: info.audioStreams.maxByOrNull { it.averageBitrate }
+                    ?: throw RingRExtractionException("No audio stream found for that link.")
 
-            if (!outFile.exists() || outFile.length() == 0L) {
-                throw RingRExtractionException("Extraction finished but the audio file wasn't found.")
+                val suffix = bestAudio.format?.suffix ?: "m4a"
+                val outFile = File(workDir, "$jobId.source.$suffix")
+                Log.i(
+                    TAG,
+                    "fetchAndExtract: format=${bestAudio.format?.name} suffix=$suffix " +
+                        "bitrate=${bestAudio.averageBitrate} host=${bestAudio.content.toHttpUrlOrNull()?.host}"
+                )
+
+                // YouTube throttles plain full-file GETs of these Googlevideo URLs
+                // to a few KB/s. Requesting the same file with a Range header
+                // avoids the throttle and returns a fast 206 Partial Content.
+                val request = OkRequest.Builder()
+                    .url(bestAudio.content)
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
+                            "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                    )
+                    .header("Range", "bytes=0-")
+                    .build()
+                audioClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw RingRExtractionException("Download failed (${resp.code}).")
+                    }
+                    val body = resp.body!!
+                    val contentLength = body.contentLength()
+                    val startMs = android.os.SystemClock.elapsedRealtime()
+                    var totalRead = 0L
+                    body.byteStream().use { input ->
+                        outFile.outputStream().use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                totalRead += n
+                            }
+                        }
+                    }
+                    val elapsed = (android.os.SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+                    Log.i(TAG, "download: status=${resp.code} $totalRead/$contentLength bytes in ${elapsed}ms (${totalRead * 1000 / elapsed} B/s)")
+                }
+
+                if (!outFile.exists() || outFile.length() == 0L) {
+                    throw RingRExtractionException("Extraction finished but the audio file wasn't found.")
+                }
+                ExtractedAudio(meta, outFile)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RingRExtractionException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "fetchAndExtract failed for $url", e)
+                throw RingRExtractionException("Could not read that link or extract its audio. Check the URL and try again.", e)
             }
-            outFile
-        } catch (e: RingRExtractionException) {
+        }
+        try {
+            return withTimeout(EXTRACTION_TIMEOUT_MS) { work.await() }
+        } catch (e: TimeoutCancellationException) {
+            work.cancel()
+            scope.cancel()
+            throw RingRExtractionException("That took too long. Check your connection and try again.", e)
+        } catch (e: CancellationException) {
+            work.cancel()
+            scope.cancel()
             throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "extractAudio failed for $url", e)
-            throw RingRExtractionException("Could not extract audio from that link.", e)
         }
     }
 
@@ -409,5 +456,6 @@ class ExtractorManager(private val context: Context) {
 
     companion object {
         private const val TAG = "ExtractorManager"
+        private const val EXTRACTION_TIMEOUT_MS = 60_000L
     }
 }

@@ -93,7 +93,7 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.lottie.compose)
 
-    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.26.4")
+    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 

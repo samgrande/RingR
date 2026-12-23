@@ -10,6 +10,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.hexcorp.ringr.extractor.NewPipeDownloader
 import okhttp3.OkHttpClient
 import org.schabi.newpipe.extractor.NewPipe
+import java.util.concurrent.TimeUnit
 
 class RingRApp : Application() {
 
@@ -28,7 +29,12 @@ class RingRApp : Application() {
             }
         })
 
-        NewPipe.init(NewPipeDownloader(OkHttpClient()))
+        val extractorClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+        NewPipe.init(NewPipeDownloader(extractorClient))
         isReady = true
         Log.i(TAG, "NewPipe initialized")
     }
