@@ -7,12 +7,25 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Android-green.svg" alt="Platform">
   <img src="https://img.shields.io/badge/license-GPLv3-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/release-v1.0.0-orange.svg" alt="Release">
+  <a href="https://f-droid.org/en/packages/com.hexcorp.ringr/">
+    <img src="https://img.shields.io/f-droid/v/com.hexcorp.ringr?style=flat-square&logo=fdroid&label=F-Droid" alt="F-Droid"/>
+  </a>
+  <a href="https://github.com/samgrande/RingR/releases">
+    <img src="https://img.shields.io/github/v/release/samgrande/RingR?style=flat-square&logo=github" alt="GitHub Release"/>
+  </a>
   <img src="https://img.shields.io/badge/API-26%2B-brightgreen.svg" alt="API">
 </p>
 
 <p align="center">
   Turn any YouTube video into a custom ringtone right on your phone.
+</p>
+
+<p align="center">
+  <a href="https://f-droid.org/en/packages/com.hexcorp.ringr/">
+    <img src="https://f-droid.org/badge/get-it-on.png"
+        alt="Get it on F-Droid"
+        height="80">
+  </a>
 </p>
 
 ## About
